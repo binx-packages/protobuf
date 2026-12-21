@@ -1,0 +1,13 @@
+// proto2 groups and unpacked repeated fields, still found in old messages.
+syntax = "proto2";
+
+package binx.test;
+
+message Old {
+  optional int32 id = 1;
+  optional group Place = 2 {
+    optional string city = 3;
+    optional int32 zip = 4;
+  }
+  repeated int32 unpacked = 5;
+}

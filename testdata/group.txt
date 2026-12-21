@@ -1,0 +1,3 @@
+id: 7
+Place { city: "Gatineau" zip: 819 }
+unpacked: [1, 2, 3]

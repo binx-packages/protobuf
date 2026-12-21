@@ -1,0 +1,421 @@
+// The wire format against Google's protoc: testdata/make.sh has protoc
+// encode the messages in testdata/*.txt, and these tests write the same
+// messages field by field and must get exactly the same bytes, then read
+// protoc's bytes back. Broken and hostile messages must fail with a reason.
+
+import fs
+import protobuf
+
+// ---------------------------------------------------------------- helpers
+
+let MIN = -9223372036854775807 - 1
+let MAX = 9223372036854775807
+
+fn golden(name: String) -> Bytes {
+  fs.read_bytes("testdata/{name}.bin") ?? panic("no testdata/{name}.bin: run testdata/make.sh")
+}
+
+fn b(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? panic("a byte out of range")
+}
+
+fn inner(name: String, count: Int) -> Bytes {
+  var w = protobuf.writer()
+  if name != "" {
+    w.string(1, name)
+  }
+  if count != 0 {
+    w.int(2, count)
+  }
+  w.done()
+}
+
+// The fields of a message, which must not be broken.
+fn all(data: Bytes) -> List[protobuf.Field] {
+  protobuf.fields(data) ?? panic("a broken message")
+}
+
+// The one field with this number.
+fn one(data: Bytes, number: Int) -> protobuf.Field {
+  for f in all(data) {
+    if f.number == number {
+      return f
+    }
+  }
+  panic("no field {number}")
+}
+
+// Every field with this number.
+fn every(data: Bytes, number: Int) -> List[protobuf.Field] {
+  var out: List[protobuf.Field] = []
+  for f in all(data) {
+    if f.number == number {
+      out.push(f)
+    }
+  }
+  out
+}
+
+// Lists as text, to compare them (lists have no `==` yet).
+fn ints(l: List[Int]) -> String {
+  var parts: List[String] = []
+  for n in l {
+    parts.push("{n}")
+  }
+  parts.join(",")
+}
+
+fn floats(l: List[Float]) -> String {
+  var parts: List[String] = []
+  for x in l {
+    parts.push("{x}")
+  }
+  parts.join(",")
+}
+
+fn bools(l: List[Bool]) -> String {
+  var parts: List[String] = []
+  for x in l {
+    parts.push("{x}")
+  }
+  parts.join(",")
+}
+
+// The message a broken input makes fail, or "" if it didn't fail.
+fn failure(data: Bytes) -> String {
+  match protobuf.fields(data) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+// ---------------------------------------------------------------- writing, as protoc does
+
+fn test_a_small_message_is_byte_for_byte_protocs() {
+  var w = protobuf.writer()
+  w.int(1, 150)
+  w.string(14, "Montréal")
+  assert_eq(w.done().hex(), golden("small").hex())
+
+  // 150 is the varint 96 01, the example in Google's encoding guide.
+  assert_eq(w.done().slice(0, 3).hex(), "089601")
+}
+
+fn test_every_kind_of_field_is_byte_for_byte_protocs() {
+  var w = protobuf.writer()
+  w.int(1, 2147483647)
+  w.int(2, MAX)
+  w.int(3, 4294967295)
+  w.int(4, -1)                     // uint64 18446744073709551615
+  w.sint(5, -64)
+  w.sint(6, 63)
+  w.fixed32(7, 4294967295)
+  w.fixed64(8, -1)
+  w.fixed32(9, -5)                 // sfixed32
+  w.fixed64(10, 5)                 // sfixed64
+  w.float(11, 1.5)
+  w.double(12, -0.1)
+  w.bool(13, true)
+  w.string(14, "Québec, été ☀")
+  w.bytes(15, b([0, 1, 255]) + "binx".to_bytes())
+  w.int(16, 2)                     // QUEBEC
+  w.message(17, inner("Laval", 42))
+
+  w.packed_int(21, [1, 300, 70000])
+  w.packed_sint(22, [-3, 3])
+  w.packed_fixed32(23, [7, 4294967295])
+  w.packed_double(24, [0.5, -2.25, 1e300])
+  w.packed_bool(25, [true, false, true])
+  w.string(26, "a")
+  w.string(26, "")
+  w.string(26, "Sherbrooke")
+  w.message(27, inner("x", 0))
+  w.message(27, inner("", -7))
+  w.packed_float(28, [3.25, -0.0])
+  w.packed_fixed64(29, [1, -1])
+  w.packed_int(30, [0, 4294967295])
+  w.int(536870911, 9)              // the highest field number there is
+
+  assert_eq(w.done().hex(), golden("full").hex())
+  assert_eq(w.len(), golden("full").len())
+}
+
+fn test_negative_and_extreme_numbers_are_byte_for_byte_protocs() {
+  var w = protobuf.writer()
+  w.int(1, -1)                     // int32 -1: ten bytes, sign-extended
+  w.int(2, MIN)
+  w.sint(5, -2147483648)
+  w.sint(6, MIN)
+  w.fixed32(9, -2147483648)
+  w.fixed64(10, -1)
+  w.packed_int(21, [-1, -2147483648, 2147483647])
+  w.packed_sint(22, [-1, 0, 1, MAX, MIN])
+  assert_eq(w.done().hex(), golden("negatives").hex())
+}
+
+fn test_groups_and_unpacked_numbers_are_byte_for_byte_protocs() {
+  var place = protobuf.writer()
+  place.string(3, "Gatineau")
+  place.int(4, 819)
+
+  var w = protobuf.writer()
+  w.int(1, 7)
+  w.group(2, place.done())
+  w.int(5, 1)
+  w.int(5, 2)
+  w.int(5, 3)
+  assert_eq(w.done().hex(), golden("group").hex())
+}
+
+fn test_empty_lists_write_nothing() {
+  var w = protobuf.writer()
+  w.packed_int(1, [])
+  w.packed_sint(2, [])
+  w.packed_bool(3, [])
+  w.packed_double(4, [])
+  w.packed_float(5, [])
+  w.packed_fixed64(6, [])
+  w.packed_fixed32(7, [])
+  assert_eq(w.len(), 0)
+  assert_eq(all(w.done()).len(), 0)
+}
+
+// ---------------------------------------------------------------- reading what protoc wrote
+
+fn test_every_kind_of_field_reads_back_from_protoc() {
+  let m = golden("full")
+  assert_eq(one(m, 1).int32(), 2147483647)
+  assert_eq(one(m, 2).int(), MAX)
+  assert_eq(one(m, 3).uint32(), 4294967295)
+  assert_eq(one(m, 4).int(), -1)
+  assert_eq(one(m, 5).sint32(), -64)
+  assert_eq(one(m, 6).sint(), 63)
+  assert_eq(one(m, 7).fixed32(), 4294967295)
+  assert_eq(one(m, 8).int(), -1)
+  assert_eq(one(m, 9).int32(), -5)
+  assert_eq(one(m, 10).int(), 5)
+  assert_eq(one(m, 11).float(), 1.5)
+  assert_eq(one(m, 12).double(), -0.1)
+  assert_eq(one(m, 13).bool(), true)
+  assert_eq(one(m, 14).string() ?? "", "Québec, été ☀")
+  assert_eq(one(m, 15).bytes().hex(), "0001ff62696e78")
+  assert_eq(one(m, 16).int(), 2)
+
+  let laval = one(m, 17).bytes()
+  assert_eq(one(laval, 1).string() ?? "", "Laval")
+  assert_eq(one(laval, 2).int(), 42)
+
+  assert_eq(ints(one(m, 21).int32s() ?? []), ints([1, 300, 70000]))
+  assert_eq(ints(one(m, 22).sints() ?? []), ints([-3, 3]))
+  assert_eq(ints(one(m, 23).fixed32s() ?? []), ints([7, 4294967295]))
+  assert_eq(floats(one(m, 24).doubles() ?? []), floats([0.5, -2.25, 1e300]))
+  assert_eq(bools(one(m, 25).bools() ?? []), bools([true, false, true]))
+
+  var cities: List[String] = []
+  for f in every(m, 26) {
+    cities.push(f.string() ?? "?")
+  }
+  assert_eq(cities.join("|"), "a||Sherbrooke")
+
+  let both = every(m, 27)
+  assert_eq(both.len(), 2)
+  assert_eq(one(both[0].bytes(), 1).string() ?? "", "x")
+  assert_eq(one(both[1].bytes(), 2).int(), -7)
+
+  let floats = one(m, 28).floats() ?? []
+  assert_eq(floats[0], 3.25)
+  assert_eq(1.0 / floats[1] < 0.0, true)     // -0.0 keeps its sign
+  assert_eq(ints(one(m, 29).fixed64s() ?? []), ints([1, -1]))
+  assert_eq(ints(one(m, 30).uint32s() ?? []), ints([0, 4294967295]))
+  assert_eq(one(m, 536870911).int32(), 9)
+}
+
+fn test_negatives_read_back_from_protoc() {
+  let m = golden("negatives")
+  assert_eq(one(m, 1).int32(), -1)
+  assert_eq(one(m, 2).int(), MIN)
+  assert_eq(one(m, 5).sint32(), -2147483648)
+  assert_eq(one(m, 6).sint(), MIN)
+  assert_eq(one(m, 9).int32(), -2147483648)
+  assert_eq(one(m, 10).int(), -1)
+  assert_eq(ints(one(m, 21).int32s() ?? []), ints([-1, -2147483648, 2147483647]))
+  assert_eq(ints(one(m, 22).sints() ?? []), ints([-1, 0, 1, MAX, MIN]))
+}
+
+fn test_a_group_reads_back_with_its_fields() {
+  let m = golden("group")
+  assert_eq(one(m, 1).int32(), 7)
+  let place = one(m, 2)
+  assert_eq(place.wire, protobuf.GROUP_START)
+  assert_eq(one(place.bytes(), 3).string() ?? "", "Gatineau")
+  assert_eq(one(place.bytes(), 4).int32(), 819)
+
+  // An unpacked repeated field reads with the same method as a packed one.
+  var ns: List[Int] = []
+  for f in every(m, 5) {
+    for n in f.int32s() ?? [] {
+      ns.push(n)
+    }
+  }
+  assert_eq(ints(ns), "1,2,3")
+}
+
+fn test_single_values_read_as_lists_too() {
+  var w = protobuf.writer()
+  w.fixed64(1, 9)
+  w.fixed32(2, -1)
+  w.int(3, 4)
+  w.sint(4, -4)
+  w.double(5, 2.5)
+  w.float(6, 0.25)
+  w.bool(7, true)
+  let m = w.done()
+  assert_eq(ints(one(m, 1).fixed64s() ?? []), ints([9]))
+  assert_eq(ints(one(m, 2).fixed32s() ?? []), ints([4294967295]))
+  assert_eq(ints(one(m, 2).sfixed32s() ?? []), ints([-1]))
+  assert_eq(ints(one(m, 3).uint32s() ?? []), ints([4]))
+  assert_eq(ints(one(m, 4).sint32s() ?? []), ints([-4]))
+  assert_eq(floats(one(m, 5).doubles() ?? []), floats([2.5]))
+  assert_eq(floats(one(m, 6).floats() ?? []), floats([0.25]))
+  assert_eq(bools(one(m, 7).bools() ?? []), bools([true]))
+}
+
+// ---------------------------------------------------------------- unknown fields
+
+fn test_unknown_fields_are_kept_byte_for_byte() {
+  // A program that knows only field 14 keeps the rest as it was, and
+  // writes it back: what a proxy or an older service does.
+  let m = golden("full")
+  var w = protobuf.writer()
+  for f in all(m) {
+    if f.number == 14 {
+      w.string(14, f.string() ?? "")
+    } else {
+      w.raw(f.raw())
+    }
+  }
+  assert_eq(w.done().hex(), m.hex())
+}
+
+// ---------------------------------------------------------------- broken and hostile messages
+
+fn test_an_empty_message_has_no_fields() {
+  assert_eq(all("".to_bytes()).len(), 0)
+}
+
+fn test_broken_messages_say_what_is_wrong() {
+  // Cut short in every place: never a crash, always a reason.
+  let full = golden("full")
+  for n in 1..full.len() {
+    let cut = full.slice(0, n)
+    let reason = failure(cut)
+    if reason != "" {
+      assert_eq(reason.starts_with("protobuf: "), true)
+    }
+  }
+
+  assert_eq(failure(b([0x08])), "protobuf: field 1 has a broken number at byte 1")
+  assert_eq(failure(b([0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])), "protobuf: field 1 has a broken number at byte 1")
+  assert_eq(failure(b([0x0a, 0x05, 0x61])), "protobuf: field 1 says it has 5 bytes, and the message ends 1 bytes later")
+  assert_eq(failure(b([0x09, 0x01, 0x02])), "protobuf: field 1 needs 8 bytes at byte 1, and the message ends first")
+  assert_eq(failure(b([0x0d, 0x01])), "protobuf: field 1 needs 4 bytes at byte 1, and the message ends first")
+  assert_eq(failure(b([0x00, 0x01])), "protobuf: field number 0 at byte 0 (numbers start at 1)")
+  assert_eq(failure(b([0x0e, 0x01])), "protobuf: field 1 has wire type 6, which doesn't exist (0 to 5)")
+  assert_eq(failure(b([0x0f])), "protobuf: field 1 has wire type 7, which doesn't exist (0 to 5)")
+  assert_eq(failure(b([0x80])), "protobuf: a broken field key at byte 0")
+  assert_eq(failure(b([0x0c])), "protobuf: an end-of-group marker for field 1 with no group open")
+  assert_eq(failure(b([0x0b, 0x08, 0x01])), "protobuf: group 1 has no end marker")
+  assert_eq(failure(b([0x0b, 0x14])), "protobuf: group 1 ends with the marker of group 2")
+  assert_eq(failure(b([0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])), "protobuf: field 1 has a broken length at byte 1")
+  // A key with a field number past 2^29 - 1.
+  assert_eq(failure(b([0x80, 0x80, 0x80, 0x80, 0x10])), "protobuf: a field number above 536870911 at byte 0")
+}
+
+fn test_groups_nested_too_deep_are_refused() {
+  var deep: List[Int] = []
+  for _ in 0..150 {
+    deep.push(0x0b)
+  }
+  for _ in 0..150 {
+    deep.push(0x0c)
+  }
+  assert_eq(failure(b(deep)), "protobuf: groups nested more than 100 deep")
+
+  var fine: List[Int] = []
+  for _ in 0..50 {
+    fine.push(0x0b)
+  }
+  for _ in 0..50 {
+    fine.push(0x0c)
+  }
+  assert_eq(failure(b(fine)), "")
+}
+
+fn test_a_field_of_the_wrong_kind_says_so() {
+  var w = protobuf.writer()
+  w.double(1, 1.0)
+  w.bytes(2, b([1, 2, 3]))
+  w.bytes(3, b([0xff, 0xfe]))
+  w.bytes(4, b([0x80]))
+  let m = w.done()
+
+  match one(m, 1).ints() {
+    ok(_) -> panic("a double read as numbers")
+    err(e) -> assert_eq(e.message, "protobuf: field 1 should be a list of varints (length-delimited value), but it's stored as a 64-bit value")
+  }
+  match one(m, 2).fixed32s() {
+    ok(_) -> panic("3 bytes read as 4-byte numbers")
+    err(e) -> assert_eq(e.message, "protobuf: field 2 has 3 bytes, not a whole number of 4-byte values")
+  }
+  match one(m, 3).string() {
+    ok(_) -> panic("bytes that aren't UTF-8 read as text")
+    err(e) -> assert_eq(e.message, "protobuf: field 3 isn't valid UTF-8 text")
+  }
+  match one(m, 4).ints() {
+    ok(_) -> panic("a cut number read")
+    err(e) -> assert_eq(e.message, "protobuf: field 4 has a broken packed number")
+  }
+}
+
+fn test_varints_drop_bits_past_64_as_google_does() {
+  // Ten bytes whose last one has more than the 64th bit: protoc and Go
+  // keep the low 64 bits.
+  let r = protobuf.read_varint(b([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]), 0)
+  assert_eq(r.value, -1)
+  assert_eq(r.next, 10)
+}
+
+fn test_a_group_with_a_two_byte_key_reads_back() {
+  // Field 20's key takes two bytes, so does its end marker's.
+  var place = protobuf.writer()
+  place.string(1, "Lévis")
+  var w = protobuf.writer()
+  w.group(20, place.done())
+  let g = one(w.done(), 20)
+  assert_eq(one(g.bytes(), 1).string() ?? "", "Lévis")
+}
+
+fn test_expect_names_every_wire_type() {
+  var w = protobuf.writer()
+  w.string(1, "x")
+  w.group(2, protobuf.writer().done())
+  let m = w.done()
+
+  let reasons = [
+    one(m, 1).expect(protobuf.VARINT, "an int64"),
+    one(m, 2).expect(protobuf.FIXED32, "a fixed32"),
+    one(m, 2).expect(protobuf.GROUP_END, "a marker"),
+    one(m, 1).expect(9, "a mystery"),
+  ]
+  var said: List[String] = []
+  for r in reasons {
+    match r {
+      ok -> said.push("ok")
+      err(e) -> said.push(e.message)
+    }
+  }
+  assert_eq(said[0], "protobuf: field 1 should be an int64 (varint), but it's stored as a length-delimited value")
+  assert_eq(said[1], "protobuf: field 2 should be a fixed32 (32-bit value), but it's stored as a group")
+  assert_eq(said[2], "protobuf: field 2 should be a marker (end of group), but it's stored as a group")
+  assert_eq(said[3], "protobuf: field 1 should be a mystery (wire type 9), but it's stored as a length-delimited value")
+}
