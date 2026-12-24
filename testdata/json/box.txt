@@ -1,0 +1,5 @@
+count: 0
+label: ""
+sizes: [1, 2]
+packed_sizes: [3]
+Lid { color: 5 }

@@ -1,0 +1,55 @@
+/*
+  The JSON mapping, compared with Go's protojson: testdata/json/make.sh
+  writes each case's binary and the JSON Go writes for it.
+*/
+
+import fs
+import protobuf
+
+// ================================================================ helpers
+
+// The files in a FileDescriptorSet (protoc --descriptor_set_out).
+fn files_in(set: Bytes) -> List[Bytes]! {
+  var out: List[Bytes] = []
+  for f in protobuf.fields(set) {
+    out.push(f.bytes())
+  }
+  out
+}
+
+fn shop() -> protobuf.Registry! {
+  protobuf.registry(files_in(fs.read_bytes("testdata/json/shop.desc")?)?)
+}
+
+fn golden(name: String) -> String! {
+  fs.read("testdata/json/{name}").trim()
+}
+
+fn bin(name: String) -> Bytes! {
+  fs.read_bytes("testdata/json/{name}.bin")
+}
+
+fn type_of(name: String) -> String {
+  if name == "box" { "shop.old.Box" } else { "shop.v1.Order" }
+}
+
+// ================================================================ the same as Go
+
+fn test_every_case_writes_what_go_writes() -> ! {
+  let r = shop()
+  for name in ["full", "empty", "zeros", "box"] {
+    assert_eq(r.to_json(type_of(name), bin(name)), golden("{name}.json"))
+    var o = protobuf.json_options()
+    o.emit_defaults = true
+    assert_eq(r.to_json_with(type_of(name), bin(name), o), golden("{name}.defaults.json"))
+  }
+}
+
+fn test_every_case_reads_back_to_the_same_bytes() -> ! {
+  let r = shop()
+  for name in ["full", "empty", "zeros", "box"] {
+    let back = r.from_json(type_of(name), golden("{name}.json"))
+    assert_eq(r.to_json(type_of(name), back), golden("{name}.json"))
+    assert_eq(back.hex(), bin(name).hex())
+  }
+}

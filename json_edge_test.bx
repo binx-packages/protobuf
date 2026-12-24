@@ -1,0 +1,520 @@
+/*
+  The JSON mapping's corners: options, well-known types at their limits,
+  broken JSON and wrong values, each with its message.
+*/
+
+import protobuf
+import json_test
+
+// ================================================================ helpers
+
+fn order(text: String) -> String! {
+  let r = json_test.shop()
+  let b = r.from_json("shop.v1.Order", text)
+  r.to_json("shop.v1.Order", b)
+}
+
+// The failure's message, or "" when it worked.
+fn problem(text: String) -> String! {
+  let r = json_test.shop()
+  match r.from_json("shop.v1.Order", text) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn says(text: String, part: String) -> ! {
+  let p = problem(text)
+  assert(p.contains(part), "`{text}` said `{p}`, not `{part}`")
+}
+
+fn known(name: String, text: String) -> String! {
+  let r = json_test.shop()
+  r.to_json("google.protobuf.{name}", r.from_json("google.protobuf.{name}", text)?)
+}
+
+fn known_problem(name: String, text: String) -> String! {
+  let r = json_test.shop()
+  match r.from_json("google.protobuf.{name}", text) {
+    ok(b) -> {
+      match r.to_json("google.protobuf.{name}", b) {
+        ok(_) -> ""
+        err(e) -> e.message
+      }
+    }
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ the registry
+
+fn test_the_registry_knows_types_enums_and_methods() -> ! {
+  let r = json_test.shop()
+  assert(r.has("shop.v1.Order"))
+  assert(r.has("google.protobuf.Timestamp"))
+  assert(not r.has("shop.v1.Nothing"))
+  assert(not r.has("google.protobuf.Nothing"))
+  assert_eq((r.message("shop.v1.Line") ?? protobuf.MessageInfo(name: "")).fields.len(), 2)
+  assert_eq((r.enum_info("shop.v1.Status") ?? protobuf.EnumInfo(name: "")).names[2], "STATUS_SHIPPED")
+  let get = r.method("/shop.v1.Orders/Get") ?? protobuf.Method(path: "", input: "", output: "")
+  assert_eq(get.input, "shop.v1.Line")
+  assert_eq(get.output, "shop.v1.Order")
+  assert_eq(get.idempotency, protobuf.NO_SIDE_EFFECTS)
+  assert(protobuf.IDEMPOTENT == 2)
+  let watch = r.method("/shop.v1.Orders/Watch") ?? get
+  assert(watch.server_streaming and not watch.client_streaming)
+  let upload = r.method("/shop.v1.Orders/Upload") ?? get
+  assert(upload.client_streaming)
+  assert_eq(protobuf.TYPE_ENUM + protobuf.TYPE_SFIXED32 + protobuf.TYPE_SINT32, 46)
+  assert_eq(protobuf.TYPE_SFIXED64 + protobuf.TYPE_SINT64, 34)
+
+  // A method's idempotency set by hand (descriptors that lost it).
+  let marked = r.idempotency("/shop.v1.Orders/Upload", protobuf.IDEMPOTENT).idempotency("/shop.v1.Orders/Nope", protobuf.IDEMPOTENT)
+  assert_eq((marked.method("/shop.v1.Orders/Upload") ?? get).idempotency, protobuf.IDEMPOTENT)
+  assert_eq(upload.idempotency, 0)
+}
+
+fn test_files_without_a_package_and_with_nested_enums() -> ! {
+  // message Box { enum Size { SMALL = 0; } Size size = 1; string cityName = 2; }
+  var value = protobuf.writer()
+  value.string(1, "SMALL")
+  value.int(2, 0)
+  var en = protobuf.writer()
+  en.string(1, "Size")
+  en.message(2, value.done())
+  var f1 = protobuf.writer()
+  f1.string(1, "size")
+  f1.int(3, 1)
+  f1.int(4, 1)
+  f1.int(5, protobuf.TYPE_ENUM)
+  f1.string(6, ".Box.Size")
+  var f2 = protobuf.writer()
+  f2.string(1, "city_name")
+  f2.int(3, 2)
+  f2.int(4, 1)
+  f2.int(5, protobuf.TYPE_STRING)
+  var m = protobuf.writer()
+  m.string(1, "Box")
+  m.message(2, f1.done())
+  m.message(2, f2.done())
+  m.message(4, en.done())
+  var file = protobuf.writer()
+  file.string(1, "box.proto")
+  file.message(4, m.done())
+  file.string(12, "proto3")
+  let r = protobuf.registry([file.done()])
+  assert(r.has("Box"))
+  assert_eq(r.to_json("Box", r.from_json("Box", '{"size":"SMALL","cityName":"Laval"}')), '{"cityName":"Laval"}')
+  assert_eq(r.to_json("Box", r.from_json("Box", '{"city_name":"Laval"}')), '{"cityName":"Laval"}')
+}
+
+fn test_a_broken_descriptor_is_invalid() {
+  let r = protobuf.registry([Bytes.from_list([10, 5, 1]) ?? "".to_bytes()]) catch e {
+    assert(e.message.contains("protobuf"))
+    return
+  }
+  assert(false, "a broken descriptor was read: {r.messages.len()}")
+}
+
+// ================================================================ options
+
+fn test_options_change_names_enums_and_defaults() -> ! {
+  let r = json_test.shop()
+  let b = r.from_json("shop.v1.Order", '{"firstLine":{"item":"x"},"status":"STATUS_PAID","history":[2,7]}')
+  var o = protobuf.json_options()
+  o.proto_names = true
+  o.enum_numbers = true
+  assert_eq(r.to_json_with("shop.v1.Order", b, o), '{"status":1,"first_line":{"item":"x"},"history":[2,7]}')
+  assert_eq(r.to_json("shop.v1.Order", b), '{"status":"STATUS_PAID","firstLine":{"item":"x"},"history":["STATUS_SHIPPED",7]}')
+}
+
+fn test_unknown_fields_and_enum_names_can_be_skipped() -> ! {
+  let r = json_test.shop()
+  var o = protobuf.json_options()
+  o.ignore_unknown = true
+  let b = r.from_json_with("shop.v1.Order", '{"nope":1,"status":"STATUS_LOST","history":["STATUS_PAID","STATUS_LOST"],"free":{"x":1}}', o)
+  assert_eq(r.to_json("shop.v1.Order", b), '{"history":["STATUS_PAID"],"free":{}}')
+  says('{"nope":1}', "has no field `nope`")
+  says('{"status":"STATUS_LOST"}', "isn't a value of enum")
+}
+
+fn test_nesting_has_a_limit() -> ! {
+  let r = json_test.shop()
+  var o = protobuf.json_options()
+  o.max_depth = 2
+  let deep = '{"extra":{"a":{"b":{"c":1}}}}'
+  let e = r.from_json_with("shop.v1.Order", deep, o) catch x {
+    assert(x.message.contains("deep"), x.message)
+    return
+  }
+  assert(false, "{e.len()}")
+}
+
+fn test_writing_respects_the_depth_limit_too() -> ! {
+  let r = json_test.shop()
+  let b = r.from_json("shop.v1.Order", '{"firstLine":{"item":"x"},"extra":{"a":[1]}}')
+  var o = protobuf.json_options()
+  o.max_depth = 0
+  let x = r.to_json_with("shop.v1.Order", b, o) catch e {
+    assert(e.message.contains("nested more than 0"), e.message)
+    return
+  }
+  assert(false, x)
+}
+
+// ================================================================ values
+
+fn test_nulls_leave_fields_unset() -> ! {
+  assert_eq(order('{"city":null,"lines":null,"stock":null,"firstLine":null,"anything":null,"nothing":null}'), '{"anything":null}')
+  assert_eq(order('{"nothing":"NULL_VALUE"}'), '{}')
+  says('{"tags":["a",null]}', "has a null")
+  says('{"stock":{"a":null}}', "has null for key")
+  says('{"card":"x","cash":{}}', "same oneof")
+  says('{"city":"x","city":"y"}', "there twice")
+  says('{"city":"x","city":null}', "there twice")
+}
+
+fn test_numbers_as_text_and_with_exponents() -> ! {
+  assert_eq(order('{"i32":"12","i64":1e3,"u32":"2.0","u64":"18446744073709551615","s32":-0,"f32":0.0e5}'), '{"i32":12,"i64":"1000","u32":2,"u64":"18446744073709551615"}')
+  assert_eq(order('{"i64":"-9223372036854775808","sf64":"100E-2","s64":"0.0001e4"}'), '{"i64":"-9223372036854775808","s64":"1","sf64":"1"}')
+  assert_eq(order('{"i32":2147483647,"sf32":-2147483648,"f64":"0"}'), '{"i32":2147483647,"sf32":-2147483648}')
+  assert_eq(order('{"i32":0.0000000000000000000001e22,"i64":0e99,"u32":0.0e-99}'), '{"i32":1}')
+  says('{"i32":2147483648}', "out of range")
+  says('{"i32":1.5}', "isn't a whole number")
+  says('{"i32":1e-30}', "isn't a whole number")
+  says('{"i32":1e30}', "out of range")
+  says('{"u32":-1}', "can't be negative")
+  says('{"u64":"18446744073709551616"}', "out of range")
+  says('{"i64":"9223372036854775808"}', "out of range")
+  says('{"i32":"12a"}', "a whole number, not")
+  says('{"i32":"+1"}', "a whole number, not")
+  says('{"i32":""}', "a whole number, not")
+  says('{"i32":true}', "is a number, not a bool")
+}
+
+fn test_floats_and_their_words() -> ! {
+  assert_eq(order('{"db":"NaN","fl":"Infinity","prices":["-Infinity",1e21,-1.5e-7,1e-6,"2.5",100]}'), '{"fl":"Infinity","db":"NaN","prices":["-Infinity",1e+21,-1.5e-7,0.000001,2.5,100]}')
+  assert_eq(order('{"weights":[16777216,0.3,-0,1e-45]}'), '{"weights":[16777216,0.3,-0,1e-45]}')
+  says('{"db":"nan"}', "is a number, not `nan`")
+  says('{"db":"1e400"}', "out of range")
+  says('{"fl":3.5e38}', "out of range")
+  says('{"db":[1]}', "is a number, not an array")
+  says('{"db":"","fl":1}', "is a number, not ``")
+}
+
+fn test_strings_bytes_and_bools() -> ! {
+  assert_eq(order('{"note":"_-8","blob":"AQ"}'), '{"note":"/+8=","blob":"AQ=="}')
+  says('{"note":"%%%"}', "isn't base64")
+  says('{"note":1}', "is base64 text, not a number")
+  says('{"city":1}', "is a string, not a number")
+  says('{"paid":"true"}', "true or false, not a string")
+  says('{"status":true}', "a name or a number, not a bool")
+  assert_eq(order('{"paid":false,"status":0,"history":[1]}'), '{"history":["STATUS_PAID"]}')
+}
+
+fn test_map_keys_of_every_kind() -> ! {
+  assert_eq(order('{"byNumber":{"10":{},"-2":{},"-10":{},"3":{}},"byBool":{"true":"y"},"byId":{"5":"STATUS_PAID","5":"STATUS_SHIPPED"}}'), '{"byNumber":{"-10":{},"-2":{},"3":{},"10":{}},"byBool":{"true":"y"},"byId":{"5":"STATUS_SHIPPED"}}')
+  says('{"byBool":{"yes":"y"}}', "true or false, not `yes`")
+  says('{"byNumber":{"x":{}}}', "a whole number, not `x`")
+  says('{"stock":[1]}', "is a JSON object, not an array")
+  says('{"tags":"a"}', "is a JSON array, not a string")
+  says('{"firstLine":1}', "is a JSON object, not a number")
+}
+
+fn test_a_map_entry_missing_its_key_or_value_reads_as_defaults() -> ! {
+  let r = json_test.shop()
+  var entry = protobuf.writer()
+  entry.int(2, 4)
+  var w = protobuf.writer()
+  w.message(24, entry.done())
+  w.message(25, "".to_bytes())
+  // A map entry stored with the wrong wire type is skipped.
+  w.int(26, 1)
+  assert_eq(r.to_json("shop.v1.Order", w.done()), '{"stock":{"":"4"},"byNumber":{"0":{}}}')
+}
+
+fn test_the_wire_quirks_go_accepts() -> ! {
+  let r = json_test.shop()
+  var w = protobuf.writer()
+  // A string field stored as a number, a message stored as a number, a
+  // repeated message stored as a number, a number stored as text: skipped.
+  w.int(14, 5)
+  w.int(17, 5)
+  w.int(18, 5)
+  w.string(1, "x")
+  // Unpacked numbers in a packed field, and an unknown field.
+  w.int(19, 4)
+  w.int(19, 5)
+  w.int(999, 1)
+  // A message seen twice is merged.
+  var a = protobuf.writer()
+  a.string(1, "a")
+  var b = protobuf.writer()
+  b.int(2, 3)
+  w.message(17, a.done())
+  w.message(17, b.done())
+  assert_eq(r.to_json("shop.v1.Order", w.done()), '{"firstLine":{"item":"a","cents":"3"},"counts":[4,5]}')
+}
+
+fn test_broken_packed_numbers_fail() -> ! {
+  let r = json_test.shop()
+  var w = protobuf.writer()
+  w.bytes(19, Bytes.from_list([255]) ?? "".to_bytes())
+  match r.to_json("shop.v1.Order", w.done()) {
+    ok(t) -> assert(false, t)
+    err(e) -> assert(e.message.contains("broken packed number"), e.message)
+  }
+  var v = protobuf.writer()
+  v.bytes(51, Bytes.from_list([1, 2, 3]) ?? "".to_bytes())
+  match r.to_json("shop.v1.Order", v.done()) {
+    ok(t) -> assert(false, t)
+    err(e) -> assert(e.message.contains("whole number of 8-byte"), e.message)
+  }
+}
+
+fn test_unknown_types_are_not_found() -> ! {
+  let r = json_test.shop()
+  let missing = r.to_json("shop.v1.Nothing", "".to_bytes()) catch NotFound {
+    "none"
+  }
+  assert_eq(missing, "none")
+  let back = r.from_json("shop.v1.Nothing", "\{\}") catch NotFound {
+    "x".to_bytes()
+  }
+  assert_eq(back.len(), 1)
+  let any = r.from_json("shop.v1.Order", '{"detail":{"@type":"x/shop.v1.Nothing"}}') catch NotFound {
+    "x".to_bytes()
+  }
+  assert_eq(any.len(), 1)
+  var a = protobuf.writer()
+  a.string(1, "x/shop.v1.Nothing")
+  var w = protobuf.writer()
+  w.message(38, a.done())
+  let text = r.to_json("shop.v1.Order", w.done()) catch NotFound {
+    "none"
+  }
+  assert_eq(text, "none")
+}
+
+// ================================================================ JSON text
+
+fn test_broken_json_says_where() -> ! {
+  says("[1]", "is a JSON object, not an array")
+  says("", "ends where a value should be")
+  says('{"a":1} x', "more after the JSON value")
+  says('{"a" 1}', "expected :")
+  says('{"a":1 "b"}', "expected , or }")
+  says('{"a":1', "an object with no end")
+  says('{1:1}', "expected a key")
+  says('{"tags":[1 2]}', "expected , or ]")
+  says('{"tags":[1', "an array with no end")
+  says('{"city":tru}', "unexpected text")
+  says('{"city":@}', "unexpected `@`")
+  says('{"i32":01}', "a broken number")
+  says('{"i32":-}', "a broken number")
+  says('{"i32":1.}', "a broken number")
+  says('{"i32":1e}', "a broken number")
+  says("\{\"city\":\"a\tb\"\}", "a control character")
+  says('{"city":"a\\x"}', "an unknown escape")
+  says('{"city":"a\\', "a string with no end")
+  says('{"city":"abc', "a string with no end")
+  says('{"city":"\\u12"}', "a broken \\u escape")
+  says('{"city":"\\u12zz"}', "a broken \\u escape")
+  says('{"city":"\\ud800"}', "a lone surrogate")
+  says('{"city":"\\udc00"}', "a lone surrogate")
+  says('{"city":"\\ud800\\u0041"}', "a broken surrogate pair")
+}
+
+fn test_escapes_read_back_as_text() -> ! {
+  assert_eq(order('{"city":"\"\\\/\b\f\n\r\t\u00e9\u20ac\ud83d\ude00 x"}'), '{"city":"\"\\\\/\b\f\n\r\té€😀 x"}')
+  assert_eq(order(" \n\t\r\{ \"tags\" : [ ] , \"stock\" : \{ \} \} "), "\{\}")
+}
+
+// ================================================================ corners
+
+fn test_map_and_key_corners() -> ! {
+  let r = json_test.shop()
+  var entry = protobuf.writer()
+  entry.string(1, "only a key")
+  var w = protobuf.writer()
+  w.message(24, entry.done())
+  w.fixed64(19, 1)
+  // proto3: a 0 that was written anyway isn't in the JSON.
+  w.int(1, 0)
+  assert_eq(r.to_json("shop.v1.Order", w.done()), '{"stock":{"only a key":"0"}}')
+  assert_eq(order('{"byNumber":{"5":{},"-3":{},"3":{},"-2":{}},"counts":[]}'), '{"byNumber":{"-3":{},"-2":{},"3":{},"5":{}}}')
+}
+
+fn test_a_map_entry_type_needs_a_key_and_a_value() -> ! {
+  let key = protobuf.FieldInfo(name: "key", json_name: "key", number: 1, kind: protobuf.TYPE_STRING)
+  let entry = protobuf.MessageInfo(name: "x.E", fields: [key], map_entry: true)
+  let field = protobuf.FieldInfo(name: "m", json_name: "m", number: 1, kind: protobuf.TYPE_MESSAGE, repeated: true, type_name: "x.E")
+  let m = protobuf.MessageInfo(name: "x.M", fields: [field], numbers: {1: 0}, names: {"m": 0})
+  let r = protobuf.Registry(messages: {"x.E": entry, "x.M": m})
+  var e = protobuf.writer()
+  e.string(1, "k")
+  var w = protobuf.writer()
+  w.message(1, e.done())
+  match r.to_json("x.M", w.done()) {
+    ok(t) -> assert(false, t)
+    err(x) -> assert(x.message.contains("doesn't have a key and a value"), x.message)
+  }
+  match r.from_json("x.M", '{"m":{"a":"b"}}') {
+    ok(_) -> assert(false)
+    err(x) -> assert(x.message.contains("doesn't have a key and a value"), x.message)
+  }
+}
+
+fn test_private_corners() -> ! {
+  let f = protobuf.Field(1, protobuf.VARINT, 3, "".to_bytes(), 0, 0, 0)
+  match protobuf.number_text(protobuf.TYPE_STRING, f) {
+    ok(t) -> assert(false, t)
+    err(e) -> assert(e.message.contains("isn't a whole number"))
+  }
+  let r = json_test.shop()
+  assert_eq(protobuf.enum_json(r, "x.Unknown", 4, protobuf.json_options()), "4")
+  let d = protobuf.Digits(false, "999", 1)
+  assert_eq(protobuf.rounded(d, 5).digits, "999")
+  let up = protobuf.rounded(d, 2)
+  assert_eq(up.digits, "1")
+  assert_eq(up.exp, 2)
+  assert_eq(protobuf.rounded(protobuf.Digits(false, "195", 1), 2).digits, "2")
+  assert_eq(protobuf.kind_name(protobuf.J_NULL), "null")
+}
+
+fn test_strings_escapes_and_depth_corners() -> ! {
+  assert_eq(order('{"city":"\\/\\u00E9"}'), '{"city":"/é"}')
+  says('{"city":"\\u1', "a broken \\u escape")
+  let r = json_test.shop()
+  var o = protobuf.json_options()
+  o.max_depth = 0
+  match r.from_json_with("shop.v1.Order", '{"firstLine":{}}', o) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("nested more than 0"), e.message)
+  }
+  match r.from_json("shop.v1.Order", "null") {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("not null"), e.message)
+  }
+}
+
+// ================================================================ well-known types
+
+fn test_timestamps_and_durations() -> ! {
+  assert_eq(known("Timestamp", '"1969-12-31T23:59:59.000001Z"'), '"1969-12-31T23:59:59.000001Z"')
+  assert_eq(known("Timestamp", '"2026-12-21T09:30:00.123456789-05:00"'), '"2026-12-21T14:30:00.123456789Z"')
+  assert_eq(known("Timestamp", '"2026-12-21t14:30:00+01:30"'), '"2026-12-21T13:00:00Z"')
+  assert_eq(known("Timestamp", '"9999-12-31T23:59:59z"'), '"9999-12-31T23:59:59Z"')
+  assert_eq(known("Duration", '"-0.000000001s"'), '"-0.000000001s"')
+  assert_eq(known("Duration", '"315576000000.5s"'), '"315576000000.500s"')
+  assert_eq(known("Duration", '"0s"'), '"0s"')
+  for bad in ['"2026-12-21"', '"2026-13-21T00:00:00Z"', '"2026-12-21T00:00:00.Z"', '"2026-12-21T00:00:00.1234567890Z"', '"2026-12-21T00:00:00+25:00"', '"2026-12-21T00:00:00 05:00"', '"2026-12-21T00:00:00"', '"0000-12-31T00:00:00Z"', '"2026-12-21T00:00:00+0a:00"', '"2026-12-2aT00:00:00Z"', '1', '"0001-01-01T00:00:00+00:01"'] {
+    assert(known_problem("Timestamp", bad) != "", bad)
+  }
+  for bad in ['"1"', '"1.s"', '"s"', '"1.0000000001s"', '"1234567890123s"', '"315576000001s"', '"1xs"', '1'] {
+    assert(known_problem("Duration", bad) != "", bad)
+  }
+  let r = json_test.shop()
+  var t = protobuf.writer()
+  t.int(1, 253402300800)
+  assert_eq(protobuf.timestamp_text(253402300800, 0) catch "bad", "bad")
+  match r.to_json("google.protobuf.Timestamp", t.done()) {
+    ok(x) -> assert(false, x)
+    err(e) -> assert(e.message.contains("out of range"))
+  }
+  var d = protobuf.writer()
+  d.int(1, 1)
+  d.int(2, -1)
+  match r.to_json("google.protobuf.Duration", d.done()) {
+    ok(x) -> assert(false, x)
+    err(e) -> assert(e.message.contains("out of range"))
+  }
+}
+
+fn test_field_masks_structs_values_and_lists() -> ! {
+  assert_eq(known("FieldMask", '"a.bC,dE"'), '"a.bC,dE"')
+  assert_eq(known("FieldMask", '""'), '""')
+  assert(known_problem("FieldMask", '"a_b"') != "")
+  assert(known_problem("FieldMask", '1') != "")
+  let r = json_test.shop()
+  var m = protobuf.writer()
+  m.string(1, "a_1")
+  match r.to_json("google.protobuf.FieldMask", m.done()) {
+    ok(x) -> assert(false, x)
+    err(e) -> assert(e.message.contains("can't be written"))
+  }
+  assert_eq(known("Struct", '{"b":[1,{"c":null}],"a":true}'), '{"a":true,"b":[1,{"c":null}]}')
+  assert(known_problem("Struct", '[1]') != "")
+  assert(known_problem("ListValue", '{}') != "")
+  assert_eq(known("Value", '[]'), '[]')
+  assert_eq(known("Value", '"NaN"'), '"NaN"')
+  assert_eq(known("Empty", '{}'), '{}')
+  assert(known_problem("Empty", '{"a":1}') != "")
+  assert(known_problem("Empty", '[]') != "")
+  var o = protobuf.json_options()
+  o.ignore_unknown = true
+  assert_eq(r.from_json_with("google.protobuf.Empty", '{"a":1}', o).len(), 0)
+
+  // A Struct entry stored wrongly, and one with no key.
+  var s = protobuf.writer()
+  s.int(1, 5)
+  var entry = protobuf.writer()
+  var v = protobuf.writer()
+  v.bool(4, true)
+  entry.message(2, v.done())
+  s.message(1, entry.done())
+  assert_eq(r.to_json("google.protobuf.Struct", s.done()), '{"":true}')
+
+  match r.to_json("google.protobuf.Value", "".to_bytes()) {
+    ok(x) -> assert(false, x)
+    err(e) -> assert(e.message.contains("no value set"))
+  }
+  var nan = protobuf.writer()
+  nan.double(2, 0.0 / 0.0)
+  match r.to_json("google.protobuf.Value", nan.done()) {
+    ok(x) -> assert(false, x)
+    err(e) -> assert(e.message.contains("NaN"))
+  }
+}
+
+fn test_wrappers_read_and_write_their_value() -> ! {
+  assert_eq(known("Int32Value", '0'), '0')
+  assert_eq(known("UInt32Value", '"7"'), '7')
+  assert_eq(known("BytesValue", '"AQ=="'), '"AQ=="')
+  assert_eq(known("StringValue", '"x"'), '"x"')
+  assert_eq(known("FloatValue", '"-Infinity"'), '"-Infinity"')
+  assert(known_problem("BoolValue", '1') != "")
+}
+
+fn test_anys_of_every_shape() -> ! {
+  assert_eq(order('{"detail":{"@type":"type.googleapis.com/shop.v1.Line"}}'), '{"detail":{"@type":"type.googleapis.com/shop.v1.Line"}}')
+  assert_eq(order('{"detail":{}}'), '{"detail":{}}')
+  assert_eq(order('{"detail":{"@type":"t/google.protobuf.Int64Value","value":"5"}}'), '{"detail":{"@type":"t/google.protobuf.Int64Value","value":"5"}}')
+  says('{"detail":[]}', "an Any is a JSON object")
+  says('{"detail":{"@type":5}}', "@type is text")
+  says('{"detail":{"item":"x"}}', "needs its @type")
+  says('{"detail":{"@type":"t/google.protobuf.Duration"}}', "under \"value\"")
+  says('{"detail":{"@type":"t/google.protobuf.Duration","value":"1s","x":1}}', "has only @type and value")
+  let r = json_test.shop()
+  var o = protobuf.json_options()
+  o.ignore_unknown = true
+  let b = r.from_json_with("shop.v1.Order", '{"detail":{"@type":"t/google.protobuf.Duration","value":"1s","x":1}}', o)
+  assert_eq(r.to_json("shop.v1.Order", b), '{"detail":{"@type":"t/google.protobuf.Duration","value":"1s"}}')
+  var a = protobuf.writer()
+  a.bytes(2, "x".to_bytes())
+  match r.to_json("google.protobuf.Any", a.done()) {
+    ok(x) -> assert(false, x)
+    err(e) -> assert(e.message.contains("no type_url"))
+  }
+}
+
+// ================================================================ any JSON
+
+fn test_any_json_reads_into_nodes() -> ! {
+  let doc = protobuf.parse_json('{"code":"not_found","details":[{"type":"x"}]}')
+  let code = doc.get(doc.root(), "code") ?? -1
+  assert_eq(doc.node(code).text, "not_found")
+  assert_eq(doc.node(doc.get(doc.root(), "details") ?? -1).kids.len(), 1)
+  assert((doc.get(doc.root(), "nope") ?? -1) == -1)
+  assert_eq(protobuf.json_quote("a\"b"), '"a\\"b"')
+}

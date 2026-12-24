@@ -1,0 +1,5 @@
+card: ""
+first_line { }
+anything { null_value: NULL_VALUE }
+wait { }
+placed { seconds: -62135596800 }

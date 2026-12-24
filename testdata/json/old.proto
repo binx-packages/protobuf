@@ -1,0 +1,15 @@
+// proto2: fields with presence, defaults, a group.
+syntax = "proto2";
+
+package shop.old;
+
+message Box {
+  optional int32 count = 1;
+  required string label = 2;
+  optional string city = 3 [default = "Montreal"];
+  repeated int32 sizes = 4;
+  repeated int32 packed_sizes = 5 [packed = true];
+  optional group Lid = 6 {
+    optional int32 color = 7;
+  }
+}

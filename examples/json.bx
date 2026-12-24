@@ -1,0 +1,42 @@
+/*
+  json.bx: a shop.v1.Order (testdata/json/shop.proto) to proto3 JSON and
+  back, as Go's protojson writes it.
+
+    binx run json.bx
+*/
+
+import fs
+import protobuf
+
+// The files of a FileDescriptorSet (protoc --descriptor_set_out): field 1.
+fn files_in(set: Bytes) -> List[Bytes]! {
+  var files: List[Bytes] = []
+  for f in protobuf.fields(set)? {
+    files.push(f.bytes())
+  }
+  files
+}
+
+fn main() -> ! {
+  let types = protobuf.registry(files_in(fs.read_bytes("../testdata/json/shop.desc")?)?)?
+
+  // From JSON to the binary message, and back.
+  let text = "\{\"city\": \"Montreal\", \"i64\": \"1437\", \"placed\": \"2026-12-21T09:30:00Z\", \"wait\": \"1.5s\", \"tags\": [\"poutine\"]\}"
+  let order = types.from_json("shop.v1.Order", text)?
+  print("{order.len()} bytes")
+  print(types.to_json("shop.v1.Order", order)?)
+
+  // The settings: field names as in the .proto file, defaults written out.
+  var o = protobuf.json_options()
+  o.proto_names = true
+  let line = types.from_json("shop.v1.Line", "\{\"item\": \"bagel\"\}")?
+  print(types.to_json_with("shop.v1.Line", line, o)?)
+  o.emit_defaults = true
+  print(types.to_json_with("shop.v1.Line", line, o)?)
+
+  // Mistakes say where they are.
+  match types.from_json("shop.v1.Order", "\{\"city\": 5\}") {
+    ok(_) -> print("read")
+    err(e) -> print(e.message)
+  }
+}
